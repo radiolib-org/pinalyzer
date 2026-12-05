@@ -52,7 +52,9 @@ static bool ui_active = false;
 static volatile sig_atomic_t quit_requested = false;
 static volatile sig_atomic_t winch_requested = false;
 
-static enum { STATE_RUN, STATE_ARMED, STATE_PAUSED } state = STATE_RUN;
+enum scope_state_e { STATE_RUN, STATE_SINGLE, STATE_STOPPED };
+static enum scope_state_e state = STATE_RUN;
+static size_t rendered_tb_idx = (size_t)-1; // timebase of the currently drawn waveforms
 static size_t tb_idx = TIMEBASE_STEPS - 1; // samples-per-cell index, tuned at startup
 static unsigned long frame_count = 0;
 static bool help_open = false;
@@ -142,12 +144,18 @@ static void handle_input(void) {
         quit_requested = true;
         break;
       case ' ':
-        if(state == STATE_PAUSED) {
-          state = STATE_RUN;
-        } else {
-          // abort any running transfer so the display freezes immediately
+        // cycle: run -> single (arm, wait for the next trigger) -> run,
+        // and from stopped -> run; abort any running transfer so state
+        // changes take effect immediately
+        if(state == STATE_RUN) {
           dma_stop();
-          state = STATE_PAUSED;
+          state = STATE_SINGLE;
+          set_msg("single: waiting for trigger");
+        } else if(state == STATE_SINGLE) {
+          dma_stop();
+          state = STATE_RUN;
+        } else if(state == STATE_STOPPED) {
+          state = STATE_RUN;
         }
         break;
       case 't':
@@ -185,12 +193,47 @@ static void handle_input(void) {
 
 // wait for the configured trigger edge on the first pin; returns true if the
 // trigger fired, false on the auto-trigger timeout. Keys are pumped while
-// waiting so quit and pause stay responsive.
+// waiting so quit and state changes stay responsive.
 static bool wait_for_trigger(void) {
   int prev = get_gpio(conf.pins[0]);
   for(int elapsed = 0; elapsed < AUTO_TRIG_MS; elapsed++) {
     handle_input();
-    if(quit_requested || (state == STATE_PAUSED)) {
+    if(quit_requested || (state != STATE_RUN)) {
+      return false;
+    }
+
+    int curr = get_gpio(conf.pins[0]);
+    bool fired = false;
+    switch(conf.trig) {
+      case TRIG_TYPE_ANY:
+        fired = (curr != prev);
+        break;
+      case TRIG_TYPE_RISING:
+        fired = ((!prev) && curr);
+        break;
+      case TRIG_TYPE_FALLING:
+        fired = (prev && (!curr));
+        break;
+      default:
+        break;
+    }
+    prev = curr;
+    if(fired) {
+      return true;
+    }
+    napms(1);
+  }
+  return false;
+}
+
+// wait for the next real trigger edge without any timeout (single-trigger
+// mode): returns true when the trigger fired, false if the user quit or
+// changed the state (e.g. cancelled the arm with the space bar)
+static bool wait_for_trigger_single(void) {
+  int prev = get_gpio(conf.pins[0]);
+  while(!quit_requested && (state == STATE_SINGLE)) {
+    handle_input();
+    if(quit_requested || (state != STATE_SINGLE)) {
       return false;
     }
 
@@ -219,16 +262,14 @@ static bool wait_for_trigger(void) {
 }
 
 // wait for the DMA frame to complete, pumping keys; returns false if the wait
-// was interrupted by quit or pause (the incomplete frame is then discarded)
-static bool wait_for_frame(void) {
+// was interrupted by quit or by a state change (the incomplete frame is then
+// discarded). The running transfer is aborted on interruption.
+static bool wait_for_frame(enum scope_state_e expected) {
   int total_ms = conf.capture_len + 1;
   for(int elapsed = 0; elapsed < total_ms; elapsed += 5) {
     napms(5);
     handle_input();
-    if(quit_requested) {
-      return false;
-    }
-    if(state == STATE_PAUSED) {
+    if(quit_requested || (state != expected)) {
       dma_stop();
       return false;
     }
@@ -262,10 +303,10 @@ static void draw_status(void) {
   double win_ms = (rate_hz > 0) ? ((double)win_s / rate_hz) * 1000.0 : 0;
 
   const char *state_str = "RUN";
-  if(state == STATE_PAUSED) {
-    state_str = "PAUSED";
-  } else if(state == STATE_ARMED) {
-    state_str = "ARMED";
+  if(state == STATE_STOPPED) {
+    state_str = "STOPPED";
+  } else if(state == STATE_SINGLE) {
+    state_str = "SINGLE";
   }
 
   char line[192];
@@ -300,7 +341,7 @@ static void draw_footer(void) {
     return;
   }
   attron(A_REVERSE);
-  mvaddnstr(LINES - 1, 0, " q:quit  space:run/pause  t:trigger  +/-:zoom  s:save  h:help ", COLS - 1);
+  mvaddnstr(LINES - 1, 0, " q:quit  space:run/single/stop  t:trigger  +/-:zoom  s:save  h:help ", COLS - 1);
   clrtoeol();
   attroff(A_REVERSE);
 }
@@ -362,14 +403,17 @@ static void draw_help(void) {
     "pinalyzer scope",
     "",
     "q, Esc     quit",
-    "space      pause / resume capture",
+    "space      cycle: run -> single -> stopped -> run",
     "t          cycle trigger: rising, falling, any, immediate",
     "+ , -      zoom: samples per terminal cell",
     "s          save the current frame to out/pinalyzer_*.sr",
     "h, ?       toggle this help",
     "",
   };
-  const char *after[] = { trig_line, "within 250 ms, the frame is captured anyway (auto-trigger).", "", "press any key to close" };
+  const char *after[] = { trig_line, "within 250 ms, the frame is captured anyway (auto-trigger).",
+                          "Single-trigger mode waits for the next trigger edge without",
+                          "a timeout, captures exactly one frame, then stops.",
+                          "", "press any key to close" };
 
   int nlines = (int)(sizeof(lines) / sizeof(lines[0]) + sizeof(after) / sizeof(after[0]));
   int width = 0;
@@ -470,6 +514,7 @@ int scope_run(void) {
   draw_waveforms();
   draw_footer();
   refresh();
+  rendered_tb_idx = tb_idx;
 
   while(!quit_requested) {
     handle_input();
@@ -507,36 +552,68 @@ int scope_run(void) {
       continue;
     }
 
-    if(state == STATE_PAUSED) {
-      draw_status();
+    if(state == STATE_STOPPED) {
+      // frozen display: re-render only when the timebase changed, keep the
+      // status line fresh (transient messages expire on their own)
+      if(tb_idx != rendered_tb_idx) {
+        erase();
+        draw_status();
+        draw_waveforms();
+        draw_footer();
+        rendered_tb_idx = tb_idx;
+      } else {
+        draw_status();
+      }
       refresh();
       napms(100);
       continue;
     }
 
-    // trigger phase (skipped for immediate triggering)
-    if(conf.trig != TRIG_TYPE_IMMEDIATE) {
-      state = STATE_ARMED;
+    if(state == STATE_SINGLE) {
+      // single-trigger mode: wait for the next real trigger edge (without the
+      // auto-trigger timeout), capture exactly one frame, then stop
       draw_status();
       refresh();
+      if(conf.trig != TRIG_TYPE_IMMEDIATE) {
+        (void)wait_for_trigger_single();
+        if(quit_requested) {
+          break;
+        }
+        if(state != STATE_SINGLE) {
+          continue; // cancelled with the space bar
+        }
+      }
+
+      dma_start();
+      if(!wait_for_frame(STATE_SINGLE)) {
+        continue; // interrupted (quit or cancelled), frame discarded
+      }
+      frame_count++;
+
+      erase();
+      draw_status();
+      draw_waveforms();
+      draw_footer();
+      refresh();
+      rendered_tb_idx = tb_idx;
+      state = STATE_STOPPED;
+      continue;
+    }
+
+    // STATE_RUN: trigger phase (skipped for immediate triggering), then capture
+    if(conf.trig != TRIG_TYPE_IMMEDIATE) {
       (void)wait_for_trigger();
       if(quit_requested) {
         break;
       }
-      if(state == STATE_PAUSED) {
-        continue; // paused while armed, nothing was captured
+      if(state != STATE_RUN) {
+        continue; // space pressed while waiting -> single-trigger mode
       }
     }
-    state = STATE_RUN;
 
-    // capture a single frame
     dma_start();
-    if(!wait_for_frame()) {
-      // interrupted by quit or pause, the frame is discarded
-      if(state != STATE_PAUSED) {
-        state = STATE_RUN;
-      }
-      continue;
+    if(!wait_for_frame(STATE_RUN)) {
+      continue; // interrupted (quit or state change), frame discarded
     }
     frame_count++;
 
@@ -546,6 +623,7 @@ int scope_run(void) {
     draw_waveforms();
     draw_footer();
     refresh();
+    rendered_tb_idx = tb_idx;
   }
 
   endwin();
