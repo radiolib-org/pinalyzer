@@ -1,4 +1,6 @@
 # pinalyzer
+[![build](https://github.com/radiolib-org/pinalyzer/actions/workflows/build.yml/badge.svg)](https://github.com/radiolib-org/pinalyzer/actions/workflows/build.yml)
+
 Raspberry Pi-based logic analyzer. Supports capturing up to 32 GPIO pins and triggering on rising/falling/any edge. Compatible with sigrok file format.
 
 ## Dependencies
