@@ -233,6 +233,16 @@ void dma_start() {
   dma_reg->cs |= DMA_WAIT_ON_WRITES | DMA_ACTIVE;
 }
 
+void dma_stop() {
+  // abort an ongoing transfer, but keep the allocated buffers
+  // (used by the scope UI to freeze the display immediately)
+  dma_reg->cs |= DMA_CHANNEL_ABORT;
+  usleep(100);
+  dma_reg->cs &= ~DMA_ACTIVE;
+  dma_reg->cs |= DMA_CHANNEL_RESET;
+  usleep(100);
+}
+
 void dma_end() {
   // shutdown DMA channel
   dma_reg->cs |= DMA_CHANNEL_ABORT;

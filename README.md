@@ -7,6 +7,7 @@ Raspberry Pi-based logic analyzer. Supports capturing up to 32 GPIO pins and tri
 
 * cmake >= 3.18
 * libzip (can be installed by `sudo apt install libzip-dev`)
+* ncurses with wide character support (can be installed by `sudo apt install libncurses-dev`)
 
 ## Building
 
@@ -23,6 +24,27 @@ An example call to capture SPI traffic on the [RadioHAT](https://github.com/radi
 ```
 sudo ./build/pinalyzer -tf -l100 -p4 -p17 -p27 -p22 -nCS#0 -nCLK -nMISO -nMOSI
 ```
+
+### Scope mode
+
+The `-S` / `--scope` option runs an interactive oscilloscope-style terminal UI instead of a one-shot capture. The UI repeatedly captures triggered frames and renders them as live waveforms, one row per pin:
+
+```
+sudo ./build/pinalyzer -S -p4 -p17 -p27 -p22 -nCS#0 -nCLK -nMISO -nMOSI
+```
+
+Keys:
+
+| Key | Action |
+| --- | --- |
+| `q`, `Esc` | quit |
+| `space` | pause / resume capture |
+| `t` | cycle trigger type (rising, falling, any, immediate) |
+| `+`, `-` | zoom (samples per terminal cell) |
+| `s` | save the current frame to `out/pinalyzer_*.sr` |
+| `h`, `?` | help |
+
+The trigger is polled on the first pin. If no trigger edge is seen within 250 ms, the frame is captured anyway (auto-trigger), so the display keeps updating even without a signal. Note that the captured pins should be configured as inputs, since the UI only reads their state.
 
 ## Limitations
 

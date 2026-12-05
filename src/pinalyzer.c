@@ -8,12 +8,15 @@
 
 #include <sys/mman.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 
 #include <zip.h>
 
 #include "argtable3/argtable3.h"
 #include "dma/dma.h"
 #include "dma/registers.h"
+#include "app.h"
+#include "scope.h"
 
 // gitrev identification from CMake
 #ifndef GITREV
@@ -33,10 +36,6 @@
 // default capture length in milliseconds
 #define CAPTURE_LEN_DEFAULT         50
 
-// maximum number of pins we support
-// no point in having more since only GPIO 0..31 are accessible on the header
-#define PINS_MAX                    32
-
 // this will later point to memory-mapped GPIO registers
 static volatile unsigned int* gpio;
 
@@ -50,21 +49,8 @@ static volatile unsigned int* gpio;
   "unitsize=1\n" \
   "total analog=0\n"
 
-enum trig_type_e {
-  TRIG_TYPE_RISING = 0,
-  TRIG_TYPE_FALLING,
-  TRIG_TYPE_ANY,
-  TRIG_TYPE_IMMEDIATE,
-};
-
-// app configuration structure
-static struct conf_t {
-  int capture_len;
-  size_t num_samples;
-  enum trig_type_e trig;
-  int pins[PINS_MAX];
-  unsigned int num_pins;
-} conf = {
+// app configuration structure (defined in app.h)
+struct conf_t conf = {
   .capture_len = CAPTURE_LEN_DEFAULT,
   .num_samples = SAMPLE_RATE_MAX,
   .trig = TRIG_TYPE_RISING,
@@ -79,6 +65,7 @@ static struct args_t {
   struct arg_int* capture_len;
   struct arg_str* trig_type;
   struct arg_str* labels;
+  struct arg_lit* scope;
   struct arg_lit* help;
   struct arg_end* end;
 } args;
@@ -93,7 +80,7 @@ static void exithandler(void) {
   fflush(stdout);
 }
 
-static int get_gpio(int pin) {
+int get_gpio(int pin) {
   return((*(gpio + GPLEV0/sizeof(uint32_t)) & (1 << (pin & 31))) != 0);
 }
 
@@ -150,11 +137,14 @@ static int zip_add_entry(zip_t *z, char* name, void* data, size_t len) {
   return(EXIT_SUCCESS);
 }
 
-static int save_sr(size_t num_samples, char* filename, double samp_rate) {
+int save_sr(size_t num_samples, char* filename, double samp_rate) {
   int err = 0;
   zip_error_t zip_err;
   zip_error_init(&zip_err);
   char workbuff[256] = { 0 };
+
+  // make sure the output directory exists (zip_open does not create it)
+  mkdir("out", 0755);
 
   // create filename based on current time
   struct timespec ts;
@@ -275,6 +265,7 @@ int main(int argc, char** argv) {
     args.capture_len = arg_int0("l", "capture_len", "ms", "Capture length, defaults to 100 milliseconds"),
     args.trig_type = arg_str0("t", "trigger", NULL, "Trigger type: r/rising, f/falling, a/any, i/immediate, defaults to rising"),
     args.labels = arg_strn("n", "names", NULL, 0, PINS_MAX, "Signal names for labeling the output, in the order provided pin numbers"),
+    args.scope = arg_lit0("S", "scope", "Run the interactive ncurses scope UI instead of a one-shot capture"),
     args.help = arg_lit0(NULL, "help", "Display this help and exit"),
     args.end = arg_end(3),
   };
@@ -316,6 +307,14 @@ int main(int argc, char** argv) {
   conf.num_pins = args.pins->count;
   for(unsigned int i = 0; i < conf.num_pins; i++) {
     conf.pins[i] = args.pins->ival[i];
+  }
+
+  // copy the probe labels for display and saving
+  for(unsigned int i = 0; i < conf.num_pins; i++) {
+    conf.names[i][0] = '\0';
+    if((unsigned int)args.labels->count > i) {
+      strncpy(conf.names[i], args.labels->sval[i], sizeof(conf.names[i]) - 1);
+    }
   }
 
   // parse the trigger type
@@ -376,12 +375,17 @@ int main(int argc, char** argv) {
   
   // intialize the DMA
   const size_t rate = args.sample_rate->count ? args.sample_rate->ival[0] : SAMPLE_RATE_DEFAULT;
+  conf.sample_rate = (unsigned int)rate;
   if(args.capture_len->count) { conf.capture_len = args.capture_len->ival[0]; }
   conf.num_samples = (rate / 1000) * conf.capture_len;
   dma_init(conf.num_samples, (rate >= SAMPLE_RATE_NO_THROTTLE) ? 0 : rate);
 
-  // run the capture
-  exitcode = run();
+  // run the capture, either one-shot or in the interactive scope UI
+  if(args.scope->count) {
+    exitcode = scope_run();
+  } else {
+    exitcode = run();
+  }
 
 exit:
   arg_freetable(argtable, sizeof(argtable)/sizeof(argtable[0]));
