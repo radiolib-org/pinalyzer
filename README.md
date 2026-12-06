@@ -41,8 +41,11 @@ Keys:
 | `space` | cycle modes: run → single-trigger → stopped → run |
 | `t` | cycle trigger type (rising, falling, any, immediate) |
 | `+`, `-` | zoom (samples per terminal cell) |
+| `←` / `→`, `PgUp` / `PgDn` | pan the view window (one cell / one page) |
 | `s` | save the current frame to `out/pinalyzer_*.sr` |
 | `h`, `?` | help |
+
+When zoomed in, the view window can be panned through the captured frame with the arrow keys and Page Up/Down. The status line shows the window start position as a time offset from the trigger, e.g. `@ 12.5ms` (adaptive units: ns/us/ms/s).
 
 The `space` key cycles through three modes: **run** captures frames continuously; **single-trigger** waits for the next trigger edge (without the auto-trigger timeout), captures exactly one frame starting at that edge, then stops; **stopped** freezes the display, and pressing `space` again resumes continuous capture.
 

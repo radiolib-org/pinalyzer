@@ -55,7 +55,9 @@ static volatile sig_atomic_t winch_requested = false;
 enum scope_state_e { STATE_RUN, STATE_SINGLE, STATE_STOPPED };
 static enum scope_state_e state = STATE_RUN;
 static size_t rendered_tb_idx = (size_t)-1; // timebase of the currently drawn waveforms
+static size_t rendered_scroll = (size_t)-1; // scroll offset of the currently drawn waveforms
 static size_t tb_idx = TIMEBASE_STEPS - 1; // samples-per-cell index, tuned at startup
+static size_t scroll_off = 0;              // window start offset in samples
 static unsigned long frame_count = 0;
 static bool help_open = false;
 static bool pending_save = false;
@@ -113,6 +115,19 @@ static void fmt_samples(char *buf, size_t buflen, size_t val) {
   }
 }
 
+// format a duration in ms for the status line (ns, us, ms, s)
+static void fmt_ms(char *buf, size_t buflen, double ms) {
+  if(ms < 0.001) {
+    snprintf(buf, buflen, "%.0fns", ms * 1e6);
+  } else if(ms < 1) {
+    snprintf(buf, buflen, "%.0fus", ms * 1000.0);
+  } else if(ms < 1000) {
+    snprintf(buf, buflen, "%.1fms", ms);
+  } else {
+    snprintf(buf, buflen, "%.2fs", ms / 1000.0);
+  }
+}
+
 // number of waveform cells that fit on screen for the current timebase
 static size_t win_samples(void) {
   int wave_cols = COLS - LABEL_WIDTH;
@@ -124,6 +139,15 @@ static size_t win_samples(void) {
     win = conf.num_samples;
   }
   return win;
+}
+
+// keep the scroll offset within the buffer for the current window size
+static void clamp_scroll(void) {
+  size_t win = win_samples();
+  size_t max_off = (win >= conf.num_samples) ? 0 : conf.num_samples - win;
+  if(scroll_off > max_off) {
+    scroll_off = max_off;
+  }
 }
 
 static void handle_input(void) {
@@ -168,6 +192,7 @@ static void handle_input(void) {
         if(tb_idx > 0) {
           tb_idx--;
         }
+        clamp_scroll();
         break;
       case '-':
       case '_':
@@ -175,7 +200,26 @@ static void handle_input(void) {
         if(tb_idx + 1 < TIMEBASE_STEPS) {
           tb_idx++;
         }
+        clamp_scroll();
         break;
+      case KEY_LEFT: {
+        size_t tb = timebase_steps[tb_idx];
+        scroll_off = (scroll_off >= tb) ? scroll_off - tb : 0;
+        break;
+      }
+      case KEY_RIGHT:
+        scroll_off += timebase_steps[tb_idx];
+        clamp_scroll();
+        break;
+      case KEY_NPAGE:
+        scroll_off += (size_t)(COLS - LABEL_WIDTH) * timebase_steps[tb_idx];
+        clamp_scroll();
+        break;
+      case KEY_PPAGE: {
+        size_t page = (size_t)(COLS - LABEL_WIDTH) * timebase_steps[tb_idx];
+        scroll_off = (scroll_off >= page) ? scroll_off - page : 0;
+        break;
+      }
       case 's':
       case 'S':
         pending_save = true;
@@ -326,9 +370,18 @@ static void draw_status(void) {
   if((n > 0) && ((size_t)n < sizeof(line)) && status_msg[0] && (now_ms() < msg_until_ms)) {
     n += snprintf(line + n, sizeof(line) - n, " | %s", status_msg);
   }
+  // window start position as a time offset from the trigger
+  char off_s[16];
   if((n > 0) && ((size_t)n < sizeof(line))) {
-    n += snprintf(line + n, sizeof(line) - n, " | %.3f MSps | trig %s (p%d) | %sS/cell | win %sS / %.0f ms | #%lu",
-                  rate_hz / 1000000.0, trig_name(), conf.pins[0], tb, win, win_ms, frame_count);
+    double off_ms = (rate_hz > 0) ? ((double)scroll_off / rate_hz) * 1000.0 : 0;
+    fmt_ms(off_s, sizeof(off_s), off_ms);
+    n += snprintf(line + n, sizeof(line) - n, " | @ %s", off_s);
+  }
+  if((n > 0) && ((size_t)n < sizeof(line))) {
+    char win_ms_s[16];
+    fmt_ms(win_ms_s, sizeof(win_ms_s), win_ms);
+    n += snprintf(line + n, sizeof(line) - n, " | %.3f MSps | trig %s (p%d) | %sS/cell | win %sS / %s | #%lu",
+                  rate_hz / 1000000.0, trig_name(), conf.pins[0], tb, win, win_ms_s, frame_count);
   }
   if(n <= 0) {
     return;
@@ -345,7 +398,7 @@ static void draw_footer(void) {
     return;
   }
   attron(A_REVERSE);
-  mvaddnstr(LINES - 1, 0, " q:quit  space:run/single/stop  t:trigger  +/-:zoom  s:save  h:help ", COLS - 1);
+  mvaddnstr(LINES - 1, 0, " q:quit space:run/single/stop t:trigger +/-:zoom arrows:pan s:save h:help ", COLS - 1);
   clrtoeol();
   attroff(A_REVERSE);
 }
@@ -382,7 +435,7 @@ static void draw_waveforms(void) {
     mvaddnstr(row, 0, label, LABEL_WIDTH - 2);
 
     for(size_t cell = 0; cell < shown; cell++) {
-      const uint32_t *p = samples + cell * tb;
+      const uint32_t *p = samples + scroll_off + cell * tb;
       bool hi = false;
       bool lo = false;
       for(size_t k = 0; k < tb; k++) {
@@ -412,6 +465,7 @@ static void draw_help(void) {
     "space      cycle: run -> single -> stopped -> run",
     "t          cycle trigger: rising, falling, any, immediate",
     "+ , -      zoom: samples per terminal cell",
+    "arrows     pan the window, PgUp/PgDn: one page",
     "s          save the current frame to out/pinalyzer_*.sr",
     "h, ?       toggle this help",
     "",
@@ -521,6 +575,7 @@ int scope_run(void) {
   draw_footer();
   refresh();
   rendered_tb_idx = tb_idx;
+  rendered_scroll = scroll_off;
 
   while(!quit_requested) {
     handle_input();
@@ -534,6 +589,7 @@ int scope_run(void) {
       if(ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && (ws.ws_row > 0) && (ws.ws_col > 0)) {
         resizeterm(ws.ws_row, ws.ws_col);
       }
+      clamp_scroll();
       clearok(stdscr, TRUE);
     }
 
@@ -559,14 +615,15 @@ int scope_run(void) {
     }
 
     if(state == STATE_STOPPED) {
-      // frozen display: re-render only when the timebase changed, keep the
-      // status line fresh (transient messages expire on their own)
-      if(tb_idx != rendered_tb_idx) {
+      // frozen display: re-render only when the view changed (zoom or pan),
+      // keep the status line fresh (transient messages expire on their own)
+      if((tb_idx != rendered_tb_idx) || (scroll_off != rendered_scroll)) {
         erase();
         draw_status();
         draw_waveforms();
         draw_footer();
         rendered_tb_idx = tb_idx;
+        rendered_scroll = scroll_off;
       } else {
         draw_status();
       }
@@ -596,12 +653,15 @@ int scope_run(void) {
       }
       frame_count++;
 
+      // a fresh frame starts at the trigger point
+      scroll_off = 0;
       erase();
       draw_status();
       draw_waveforms();
       draw_footer();
       refresh();
       rendered_tb_idx = tb_idx;
+      rendered_scroll = scroll_off;
       state = STATE_STOPPED;
       continue;
     }
@@ -630,6 +690,7 @@ int scope_run(void) {
     draw_footer();
     refresh();
     rendered_tb_idx = tb_idx;
+    rendered_scroll = scroll_off;
   }
 
   endwin();
