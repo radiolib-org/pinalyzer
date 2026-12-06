@@ -287,6 +287,12 @@ static void do_save(void) {
   }
 }
 
+// maximum number of channel rows that fit on screen:
+// blank line below the header, one blank line between traces
+static int max_channels(void) {
+  return (LINES - 2) / 2;
+}
+
 static void draw_status(void) {
   int maxw = COLS - 1;
   if(maxw < 10) {
@@ -310,9 +316,13 @@ static void draw_status(void) {
   }
 
   char line[192];
-  // note: the transient message goes right after the state, so it stays
-  // visible even on narrow (80 column) terminals
+  // note: the overflow note and the transient message go right after the
+  // state, so they stay visible even on narrow (80 column) terminals
   int n = snprintf(line, sizeof(line), " %s", state_str);
+  int overflow = (int)conf.num_pins - max_channels();
+  if((n > 0) && (overflow > 0) && ((size_t)n < sizeof(line))) {
+    n += snprintf(line + n, sizeof(line) - n, " | +%d ch", overflow);
+  }
   if((n > 0) && ((size_t)n < sizeof(line)) && status_msg[0] && (now_ms() < msg_until_ms)) {
     n += snprintf(line + n, sizeof(line) - n, " | %s", status_msg);
   }
@@ -322,12 +332,6 @@ static void draw_status(void) {
   }
   if(n <= 0) {
     return;
-  }
-
-  // note channels that do not fit on screen
-  int overflow = (int)conf.num_pins - (LINES - 2);
-  if((overflow > 0) && ((size_t)n < sizeof(line))) {
-    snprintf(line + n, sizeof(line) - n, " | +%d ch", overflow);
   }
 
   attron(A_REVERSE);
@@ -358,12 +362,14 @@ static void draw_waveforms(void) {
   const uint32_t *samples = (const uint32_t *)dma_get_samp_ptr(0);
 
   int chans = (int)conf.num_pins;
-  int max_chans = LINES - 2; // status line + footer
+  int max_chans = max_channels();
   if(chans > max_chans) {
     chans = max_chans;
   }
 
   for(int c = 0; c < chans; c++) {
+    // trace rows start at 2 (blank line below the header), one blank line between traces
+    int row = 2 * c + 2;
     uint32_t bit = 1UL << (conf.pins[c] & 31);
 
     // channel label: probe name if provided, else the BCM pin number
@@ -373,7 +379,7 @@ static void draw_waveforms(void) {
     } else {
       snprintf(label, sizeof(label), "p%d", conf.pins[c]);
     }
-    mvaddnstr(c + 1, 0, label, LABEL_WIDTH - 2);
+    mvaddnstr(row, 0, label, LABEL_WIDTH - 2);
 
     for(size_t cell = 0; cell < shown; cell++) {
       const uint32_t *p = samples + cell * tb;
@@ -389,7 +395,7 @@ static void draw_waveforms(void) {
           break;
         }
       }
-      mvaddstr(c + 1, LABEL_WIDTH + (int)cell, hi ? (lo ? glyph_trn : glyph_high) : glyph_low);
+      mvaddstr(row, LABEL_WIDTH + (int)cell, hi ? (lo ? glyph_trn : glyph_high) : glyph_low);
     }
   }
 }
