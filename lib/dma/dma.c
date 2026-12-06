@@ -92,10 +92,13 @@ static DMAMemHandle *dma_malloc(unsigned int size) {
   // Documentation: https://github.com/raspberrypi/firmware/wiki/Mailbox-property-interface
   mem->mb_handle = mem_alloc(dma_conf.mailbox_fd, size, PAGE_SIZE, MEM_FLAG_L1_NONALLOCATING);
   mem->bus_addr = mem_lock(dma_conf.mailbox_fd, mem->mb_handle);
+  // firmware refuses oversized/fragmented requests: bus_addr is 0 on failure
+  if(mem->bus_addr == 0) {
+    fprintf(stderr, "mailbox alloc failed: %zu bytes (out of firmware DMA memory; reduce -l/-s or reboot)\n", size);
+    exit(EXIT_FAILURE);
+  }
   mem->virtual_addr = mapmem(BUS_TO_PHYS(mem->bus_addr), size);
   mem->size = size;
-
-  assert(mem->bus_addr != 0);
 
   fprintf(stderr, "MBox alloc: %d bytes, bus: %08X, virt: %08X\n", mem->size, mem->bus_addr, (int)mem->virtual_addr);
 
@@ -103,6 +106,10 @@ static DMAMemHandle *dma_malloc(unsigned int size) {
 }
 
 static void dma_free(DMAMemHandle *mem) {
+  // tolerate partially initialized state (e.g. cleanup after a failed alloc)
+  if(mem == NULL) {
+    return;
+  }
   if(mem->virtual_addr == NULL) {
     return;
   }
@@ -244,6 +251,10 @@ void dma_stop() {
 }
 
 void dma_end() {
+  // not initialized yet: nothing to shut down
+  if(dma_reg == NULL) {
+    return;
+  }
   // shutdown DMA channel
   dma_reg->cs |= DMA_CHANNEL_ABORT;
   usleep(100);

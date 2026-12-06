@@ -34,6 +34,7 @@ https://github.com/raspberrypi/userland/blob/master/host_applications/linux/apps
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#include <errno.h>
 
 #include "mailbox.h"
 
@@ -61,7 +62,7 @@ void *mapmem(unsigned base, unsigned size)
    printf("base=0x%x, mem=%p\n", base, mem);
 #endif
    if (mem == MAP_FAILED) {
-      printf("mmap error %d\n", (int)mem);
+      printf("mmap error %d (phys 0x%x, size %u): %s\n", errno, base, size, strerror(errno));
       exit (-1);
    }
    close(mem_fd);
