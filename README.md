@@ -47,6 +47,24 @@ Keys:
 
 When zoomed in, the view window can be panned through the captured frame with the arrow keys and Page Up/Down. The status line shows the window start position as a time offset from the trigger, e.g. `@ 12.5ms` (adaptive units: ns/us/ms/s).
 
+### SPI decoding
+
+The `--spi-*` options decode the SPI bus from the captured samples and show the bytes as extra rows below the traces, following zoom and pan:
+
+```
+sudo ./build/pinalyzer -S -t f -s 1000000 -l 200 -p11 -p10 -p9 -nSCK -nMOSI -nMISO --spi-sck 11 --spi-mosi 10 --spi-miso 9
+```
+
+| Option | Meaning |
+| --- | --- |
+| `--spi-sck`, `--spi-mosi` | BCM pins for SCK and MOSI (both required to enable decoding) |
+| `--spi-miso` | optional MISO pin; adds a second row with the received bytes |
+| `--spi-cs` | optional active-low chip select; frames the decode into transactions separated by `&#124;` |
+| `--spi-mode` | SPI mode (CPOL/CPHA), defaults to `0` |
+| `--spi-lsb` | decode bits LSB first (default is MSB first) |
+
+All configured SPI pins must be part of the capture set given with `-p`. The MOSI row shows the bytes shifted out by the host, e.g. `m0 5D 00 12 | 5D 00 34`; `(idle)` or `(cs idle)` is shown while no byte completes in the visible window. Decoding runs in the scope UI only.
+
 The `space` key cycles through three modes: **run** captures frames continuously; **single-trigger** waits for the next trigger edge (without the auto-trigger timeout), captures exactly one frame starting at that edge, then stops; **stopped** freezes the display, and pressing `space` again resumes continuous capture.
 
 The trigger is polled on the first pin. If no trigger edge is seen within 250 ms, the frame is captured anyway (auto-trigger), so the display keeps updating even without a signal. Note that the captured pins should be configured as inputs, since the UI only reads their state.

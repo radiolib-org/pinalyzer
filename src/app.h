@@ -14,6 +14,16 @@ enum trig_type_e {
   TRIG_TYPE_IMMEDIATE,
 };
 
+// SPI decode configuration for the scope UI; pins are -1 when not configured
+struct spi_conf_t {
+  int sck;
+  int mosi;
+  int miso;
+  int cs;
+  int mode; // SPI mode 0..3 (CPOL/CPHA)
+  int lsb;  // non-zero: LSB first
+};
+
 // app configuration structure
 struct conf_t {
   int capture_len;            // capture window length, milliseconds
@@ -23,6 +33,7 @@ struct conf_t {
   int pins[PINS_MAX];
   unsigned int num_pins;
   char names[PINS_MAX][24];   // optional probe labels, empty if not given
+  struct spi_conf_t spi;
 };
 
 extern struct conf_t conf;

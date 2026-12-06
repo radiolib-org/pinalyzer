@@ -66,6 +66,12 @@ static struct args_t {
   struct arg_str* trig_type;
   struct arg_str* labels;
   struct arg_lit* scope;
+  struct arg_int* spi_sck;
+  struct arg_int* spi_mosi;
+  struct arg_int* spi_miso;
+  struct arg_int* spi_cs;
+  struct arg_int* spi_mode;
+  struct arg_lit* spi_lsb;
   struct arg_lit* help;
   struct arg_end* end;
 } args;
@@ -266,6 +272,12 @@ int main(int argc, char** argv) {
     args.trig_type = arg_str0("t", "trigger", NULL, "Trigger type: r/rising, f/falling, a/any, i/immediate, defaults to rising"),
     args.labels = arg_strn("n", "names", NULL, 0, PINS_MAX, "Signal names for labeling the output, in the order provided pin numbers"),
     args.scope = arg_lit0("S", "scope", "Run the interactive ncurses scope UI instead of a one-shot capture"),
+    args.spi_sck = arg_int0(NULL, "spi-sck", "n", "BCM pin carrying SCK; enables SPI decoding in the scope UI (needs --spi-mosi)"),
+    args.spi_mosi = arg_int0(NULL, "spi-mosi", "n", "BCM pin carrying MOSI"),
+    args.spi_miso = arg_int0(NULL, "spi-miso", "n", "BCM pin carrying MISO, optional; decoded RX bytes are shown in a second row"),
+    args.spi_cs = arg_int0(NULL, "spi-cs", "n", "BCM pin carrying an active-low chip select, optional; frames the decode into transactions"),
+    args.spi_mode = arg_int0(NULL, "spi-mode", "0-3", "SPI mode (CPOL/CPHA), defaults to 0"),
+    args.spi_lsb = arg_lit0(NULL, "spi-lsb", "Decode bits LSB first (default is MSB first)"),
     args.help = arg_lit0(NULL, "help", "Display this help and exit"),
     args.end = arg_end(3),
   };
@@ -314,6 +326,56 @@ int main(int argc, char** argv) {
     conf.names[i][0] = '\0';
     if((unsigned int)args.labels->count > i) {
       strncpy(conf.names[i], args.labels->sval[i], sizeof(conf.names[i]) - 1);
+    }
+  }
+
+  // parse SPI decode configuration (scope UI); all configured pins must be
+  // part of the capture set since decoding reads from the sample buffer
+  conf.spi.sck = conf.spi.mosi = conf.spi.miso = conf.spi.cs = -1;
+  conf.spi.mode = 0;
+  conf.spi.lsb = 0;
+  if((args.spi_sck->count > 0) || (args.spi_mosi->count > 0) || (args.spi_miso->count > 0) ||
+     (args.spi_cs->count > 0) || (args.spi_mode->count > 0) || (args.spi_lsb->count > 0)) {
+    if((args.spi_sck->count == 0) || (args.spi_mosi->count == 0)) {
+      fprintf(stderr, "SPI decoding requires both --spi-sck and --spi-mosi\n");
+      exitcode = EXIT_FAILURE;
+      goto exit;
+    }
+    conf.spi.sck = args.spi_sck->ival[0];
+    conf.spi.mosi = args.spi_mosi->ival[0];
+    if(args.spi_miso->count > 0) {
+      conf.spi.miso = args.spi_miso->ival[0];
+    }
+    if(args.spi_cs->count > 0) {
+      conf.spi.cs = args.spi_cs->ival[0];
+    }
+    if(args.spi_mode->count > 0) {
+      conf.spi.mode = args.spi_mode->ival[0];
+      if((conf.spi.mode < 0) || (conf.spi.mode > 3)) {
+        fprintf(stderr, "Invalid SPI mode: %d\n", conf.spi.mode);
+        exitcode = EXIT_FAILURE;
+        goto exit;
+      }
+    }
+    conf.spi.lsb = (args.spi_lsb->count > 0);
+
+    const int spi_pins[] = {conf.spi.sck, conf.spi.mosi, conf.spi.miso, conf.spi.cs};
+    for(int p = 0; p < 4; p++) {
+      if(spi_pins[p] < 0) {
+        continue;
+      }
+      bool found = false;
+      for(unsigned int i = 0; i < conf.num_pins; i++) {
+        if(conf.pins[i] == spi_pins[p]) {
+          found = true;
+          break;
+        }
+      }
+      if(!found) {
+        fprintf(stderr, "SPI pin %d is not part of the capture set (-p)\n", spi_pins[p]);
+        exitcode = EXIT_FAILURE;
+        goto exit;
+      }
     }
   }
 

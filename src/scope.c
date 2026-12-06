@@ -28,6 +28,7 @@
 #include "app.h"
 #include "dma/dma.h"
 #include "scope.h"
+#include "spi.h"
 
 // geometry
 #define LABEL_WIDTH 12 // characters reserved for the channel labels
@@ -56,6 +57,7 @@ enum scope_state_e { STATE_RUN, STATE_SINGLE, STATE_STOPPED };
 static enum scope_state_e state = STATE_RUN;
 static size_t rendered_tb_idx = (size_t)-1; // timebase of the currently drawn waveforms
 static size_t rendered_scroll = (size_t)-1; // scroll offset of the currently drawn waveforms
+static struct spi_decode_t spi_out;         // decoded SPI bytes of the drawn window
 static size_t tb_idx = TIMEBASE_STEPS - 1; // samples-per-cell index, tuned at startup
 static size_t scroll_off = 0;              // window start offset in samples
 static unsigned long frame_count = 0;
@@ -334,7 +336,13 @@ static void do_save(void) {
 // maximum number of channel rows that fit on screen:
 // blank line below the header, one blank line between traces
 static int max_channels(void) {
-  return (LINES - 2) / 2;
+  // status row and footer are fixed; with SPI decoding active, also reserve
+  // a blank row plus one row per decoded stream below the traces
+  int rows = LINES - 2;
+  if(conf.spi.sck >= 0) {
+    rows -= 3;
+  }
+  return rows / 2;
 }
 
 static void draw_status(void) {
@@ -453,6 +461,84 @@ static void draw_waveforms(void) {
   }
 }
 
+// format decoded bytes as hex; chip-select transactions are separated by
+// " | " and anything that does not fit becomes a "+N" remainder marker
+static void spi_format(char *buf, size_t buflen, const struct spi_decode_t *d, const uint8_t *bytes, int width) {
+  size_t pos = (size_t)snprintf(buf, buflen, "m%d ", conf.spi.mode);
+  size_t remaining = 0;
+  for(uint16_t t = 0; t < d->txn_cnt; t++) {
+    size_t from = d->txn[t];
+    size_t to = ((t + 1) < d->txn_cnt) ? d->txn[t + 1] : d->len;
+    if((from >= d->len) || (to <= from)) {
+      continue;
+    }
+    if(t > 0) {
+      if((pos + 4) > (size_t)width) {
+        remaining = d->len - from;
+        goto done;
+      }
+      pos += (size_t)snprintf(buf + pos, buflen - pos, " | ");
+    }
+    for(size_t i = from; i < to; i++) {
+      size_t need = ((i + 1) < to) ? 3 : 2;
+      if((pos + need) > (size_t)width) {
+        remaining = d->len - i;
+        goto done;
+      }
+      pos += (size_t)snprintf(buf + pos, buflen - pos, "%02X%s", bytes[i], ((i + 1) < to) ? " " : "");
+    }
+  }
+done:
+  if(remaining > 0) {
+    if((pos + 6) < buflen) {
+      pos += (size_t)snprintf(buf + pos, buflen - pos, " +%zu", remaining);
+    }
+  }
+  if(pos >= buflen) {
+    pos = buflen - 1;
+  }
+  buf[pos] = '\0';
+}
+
+// render the decoded SPI bytes of the visible window as rows below the traces
+static void draw_spi(void) {
+  if(conf.spi.sck < 0) {
+    return;
+  }
+
+  int chans = (int)conf.num_pins;
+  int max_chans = max_channels();
+  if(chans > max_chans) {
+    chans = max_chans;
+  }
+  // blank row below the traces, then one row per decoded stream
+  int row = 2 + 2 * chans + 1;
+  if(row + 1 >= LINES - 1) {
+    return;
+  }
+
+  spi_decode((const uint32_t *)dma_get_samp_ptr(0), scroll_off, win_samples(), &conf.spi, &spi_out);
+
+  static const char *const streams[] = {"MOSI", "MISO"};
+  for(int s = 0; s < 2; s++) {
+    if((s == 1) && (conf.spi.miso < 0)) {
+      break;
+    }
+    if((row + s) >= (LINES - 1)) {
+      break;
+    }
+
+    char content[512];
+    if(spi_out.len == 0) {
+      snprintf(content, sizeof(content), "%s", (conf.spi.cs >= 0) ? "(cs idle)" : "(idle)");
+    } else {
+      spi_format(content, sizeof(content), &spi_out, (s == 0) ? spi_out.tx : spi_out.rx, COLS - LABEL_WIDTH - 2);
+    }
+    mvaddnstr(row + s, 0, streams[s], LABEL_WIDTH - 2);
+    mvaddnstr(row + s, LABEL_WIDTH, content, COLS - LABEL_WIDTH - 1);
+  }
+}
+
 static void draw_help(void) {
   char trig_line[80];
   snprintf(trig_line, sizeof(trig_line),
@@ -468,6 +554,8 @@ static void draw_help(void) {
     "arrows     pan the window, PgUp/PgDn: one page",
     "s          save the current frame to out/pinalyzer_*.sr",
     "h, ?       toggle this help",
+    "",
+    "--spi-*    SPI decode rows below the traces",
     "",
   };
   const char *after[] = { trig_line, "within 250 ms, the frame is captured anyway (auto-trigger).",
@@ -572,6 +660,7 @@ int scope_run(void) {
   erase();
   draw_status();
   draw_waveforms();
+  draw_spi();
   draw_footer();
   refresh();
   rendered_tb_idx = tb_idx;
@@ -621,6 +710,7 @@ int scope_run(void) {
         erase();
         draw_status();
         draw_waveforms();
+        draw_spi();
         draw_footer();
         rendered_tb_idx = tb_idx;
         rendered_scroll = scroll_off;
@@ -658,6 +748,7 @@ int scope_run(void) {
       erase();
       draw_status();
       draw_waveforms();
+      draw_spi();
       draw_footer();
       refresh();
       rendered_tb_idx = tb_idx;
@@ -687,6 +778,7 @@ int scope_run(void) {
     erase();
     draw_status();
     draw_waveforms();
+    draw_spi();
     draw_footer();
     refresh();
     rendered_tb_idx = tb_idx;
